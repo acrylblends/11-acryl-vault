@@ -1,6 +1,6 @@
 name: Release
 
-# This app as installers for every computer, made by acrylblends release-workflow (@acryldev/blends 1.7.45): a DMG (macOS arm64 and x64), an NSIS
+# This app as installers for every computer, made by acrylblends release-workflow (@acryldev/blends 1.7.63): a DMG (macOS arm64 and x64), an NSIS
 # installer (Windows x64), a Debian package and a portable tarball with a PKGBUILD (Linux x64), each carrying everything the app needs. A tag
 # v<version> publishes them as this repository's Latest release: its page is the link to send. Run by hand, it builds them as workflow artifacts only.
 on:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  ACRYLBLENDS: '@acryldev/blends@1.7.45'
+  ACRYLBLENDS: '@acryldev/blends@1.7.63'
   PRODUCT: "ACRYL Vault"
 
 jobs:

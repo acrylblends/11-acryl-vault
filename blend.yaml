@@ -4,7 +4,7 @@ kind: Blueprint
 metadata:
   id: acryl.vault
   name: "ACRYL Vault"
-  version: 0.1.0
+  version: 0.1.1
   category: cybersecurity
   description: "ACRYL Vault desktop app: your own Bitwarden-compatible vault, local broker and agent MCP server in one installer. One master password; everything is encrypted on your computer and agents never see raw credentials."
   license: MIT

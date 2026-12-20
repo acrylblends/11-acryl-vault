@@ -1,6 +1,6 @@
 {
   "name": "acryl-vault",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "ACRYL Vault desktop app: the vault, broker, web client and agent MCP server in one installer.",
