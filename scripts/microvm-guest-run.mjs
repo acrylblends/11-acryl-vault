@@ -5,13 +5,19 @@
  */
 
 import { spawn } from "node:child_process";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 
 const CLI = "/opt/acryl-vault/node_modules/acrylmicrovmts/dist/cli.js";
 const VAULT_PORT = 18443;
 const BROKER_PORT = 14322;
-const hostBrokerUrl = process.env.ACRYL_VAULT_HOST_BROKER_URL || `http://127.0.0.1:${BROKER_PORT}`;
-const mcpCommand = process.env.ACRYL_VAULT_MCP_COMMAND || "";
+let config = { hostBrokerUrl: "", mcpCommand: "" };
+try {
+  config = JSON.parse(readFileSync("/data/microvm.json", "utf8"));
+} catch {
+  // defaults below keep the services usable without the file
+}
+const hostBrokerUrl = config.hostBrokerUrl || `http://127.0.0.1:${BROKER_PORT}`;
+const mcpCommand = config.mcpCommand || "";
 const node = process.execPath;
 
 let stopping = false;

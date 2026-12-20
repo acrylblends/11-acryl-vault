@@ -320,6 +320,13 @@ export class LocalServices {
     const microvmHome = join(dataRoot, "microvm");
     mkdirSync(microvmHome, { recursive: true, mode: 0o700 });
     writePolicy(join(input.home, "broker"), MICROVM_VAULT_PORT);
+    // Runtime environment reaches the guest through the kernel cmdline, where
+    // spaces and quotes split arguments; pass the host values in the mounted home instead.
+    writeFileSync(
+      join(input.home, "microvm.json"),
+      `${JSON.stringify({ hostBrokerUrl: `http://127.0.0.1:${input.brokerPort}`, mcpCommand: input.mcpCommand }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
     const sdk = await import("acrylmicrovm");
     const runtime = new sdk.JsAcrylMicrovm({ homeDir: microvmHome });
     try {
@@ -341,10 +348,6 @@ export class LocalServices {
         ],
         network: { outbound: { mode: "enabled" }, inbound: { mode: "disabled" } },
         entrypoint: ["/usr/local/bin/node", "/opt/acryl-vault/guest-run.mjs"],
-        env: [
-          { key: "ACRYL_VAULT_HOST_BROKER_URL", value: `http://127.0.0.1:${input.brokerPort}` },
-          { key: "ACRYL_VAULT_MCP_COMMAND", value: input.mcpCommand },
-        ],
         autoDelete: 0,
       },
       MICROVM_BOX_NAME,
