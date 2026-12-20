@@ -1,0 +1,16 @@
+# The app as data, in ACRYL's Blend format (blends.acryl.dev/v1alpha1).
+apiVersion: blends.acryl.dev/v1alpha1
+kind: Blueprint
+metadata:
+  id: acryl.vault
+  name: "ACRYL Vault"
+  version: 0.1.0
+  category: cybersecurity
+  description: "ACRYL Vault desktop app: your own Bitwarden-compatible vault, local broker and agent MCP server in one installer. One master password; everything is encrypted on your computer and agents never see raw credentials."
+  license: MIT
+  visibility: public
+spec:
+  runtime: cordis
+  parameters:
+    hostname: { type: string, default: 127.0.0.1 }
+  rows: []

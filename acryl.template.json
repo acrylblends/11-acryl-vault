@@ -1,0 +1,5 @@
+{
+  "name": "ACRYL Vault",
+  "description": "ACRYL Vault desktop app: your own Bitwarden-compatible vault, local broker and agent MCP server in one installer.",
+  "plugins": []
+}
