@@ -8,7 +8,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { get as httpGet } from "node:http";
 import { get as httpsGet } from "node:https";
 import { createServer } from "node:net";
@@ -26,8 +26,10 @@ export interface IsolationStatus {
 
 export interface ServicesOptions {
   readonly dataRoot: string;
+  /** The @-mcp command template; {{brokerUrl}} and {{token}} are substituted when an agent is connected. */
   readonly mcpCommand: string;
-  readonly isolation: IsolationStatus;
+  /** Packaged OCI guest image for the desktop microVM (vendor/microvm/rootfs). */
+  readonly microvmRootfs?: string;
   readonly log?: (line: string) => void;
 }
 
@@ -48,10 +50,10 @@ export interface AppConfigFile {
 
 export const configFile = (dataRoot: string): string => join(dataRoot, "config.json");
 export const connectionFile = (dataRoot: string): string => join(dataRoot, "connection.json");
-export const pairingTokenFile = (dataRoot: string): string => join(dataRoot, "pairing-token");
-export const tlsDir = (dataRoot: string): string => join(dataRoot, "tls");
-export const logsDir = (dataRoot: string): string => join(dataRoot, "logs");
+export const pairingTokenFile = (dataRoot: string): string => join(homeDir(dataRoot), "pairing-token");
 export const homeDir = (dataRoot: string): string => join(dataRoot, "home");
+export const tlsDir = (dataRoot: string): string => join(homeDir(dataRoot), "tls");
+export const logsDir = (dataRoot: string): string => join(dataRoot, "logs");
 
 export function readAppConfig(dataRoot: string): AppConfigFile {
   try {
@@ -105,8 +107,8 @@ async function choosePort(preferred: number | undefined, taken: Set<number>): Pr
 }
 
 function ensurePairingToken(dataRoot: string): string {
-  mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
   const file = pairingTokenFile(dataRoot);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   if (existsSync(file)) {
     const existing = readFileSync(file, "utf8").trim();
     if (existing.length >= 32) return existing;
@@ -188,7 +190,17 @@ function brokerAlive(port: number): Promise<boolean> {
   });
 }
 
+interface MicrovmHandle {
+  readonly runtime: { remove(idOrName: string, force?: boolean): Promise<void>; shutdown(timeout?: number): Promise<void> };
+  readonly box: { stop(): Promise<void> };
+}
+
+const MICROVM_BOX_NAME = "acryl-vault";
+const MICROVM_VAULT_PORT = 18443;
+const MICROVM_BROKER_PORT = 14322;
+
 export class LocalServices {
+  private microvm: MicrovmHandle | undefined;
   private vault: ChildProcess | undefined;
   private broker: ChildProcess | undefined;
   private stopping = false;
@@ -219,6 +231,7 @@ export class LocalServices {
     const home = homeDir(dataRoot);
     const vaultDir = join(home, "vault");
     const brokerDir = join(home, "broker");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
     mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
     mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
     rmSync(connectionFile(dataRoot), { force: true });
@@ -233,12 +246,153 @@ export class LocalServices {
     writeAppConfig(dataRoot, { ...config, vaultPort, brokerPort });
 
     if (!existsSync(join(brokerDir, "keys.json"))) initBrokerState(brokerDir, {});
-    writePolicy(brokerDir, vaultPort);
-
     const cli = cliPath();
     const vaultUrl = `https://127.0.0.1:${vaultPort}`;
     const brokerUrl = `http://127.0.0.1:${brokerPort}`;
     const mcpCommand = this.options.mcpCommand.replaceAll("{{brokerUrl}}", brokerUrl);
+
+    let isolation = this.preferredIsolation();
+    if (isolation.mode === "microvm") {
+      try {
+        await this.startMicrovm({ home, vaultPort, brokerPort, mcpCommand });
+        isolation = { mode: "microvm" };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.log(`microvm did not start, using local processes: ${message}`);
+        await this.stopMicrovm();
+        isolation = { mode: "process", reason: microvmFallbackReason(message) };
+      }
+    }
+    if (isolation.mode === "process") {
+      writePolicy(brokerDir, vaultPort);
+      await this.startProcesses({ cli, home, vaultDir, brokerDir, vaultPort, brokerPort, mcpCommand, isolation });
+    }
+
+    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      connectionFile(dataRoot),
+      `${JSON.stringify({ vaultUrl, brokerUrl, pairingToken: this.token }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    return {
+      vaultUrl,
+      brokerUrl,
+      pairingToken: this.token,
+      tls: this.tls,
+      isolation,
+      connectionFile: connectionFile(dataRoot),
+    };
+  }
+
+  private preferredIsolation(): IsolationStatus {
+    const rootfs = this.options.microvmRootfs;
+    if (process.platform === "win32") {
+      return { mode: "process", reason: "MicroVM isolation is off on Windows because ACRYL microVMs need Linux KVM or macOS Hypervisor.framework. Your vault works the same way as local services." };
+    }
+    if (process.platform === "darwin" && process.arch !== "arm64") {
+      return { mode: "process", reason: "MicroVM isolation is off on Intel Macs because ACRYL microVMs support Apple Silicon only. Your vault works the same way as local services." };
+    }
+    if (process.platform !== "darwin" && process.platform !== "linux") {
+      return { mode: "process", reason: "MicroVM isolation is off because ACRYL microVMs run on macOS Apple Silicon and Linux KVM only. Your vault works the same way as local services." };
+    }
+    if (process.platform === "linux") {
+      try {
+        accessSync("/dev/kvm", fsConstants.R_OK | fsConstants.W_OK);
+      } catch {
+        return {
+          mode: "process",
+          reason: "MicroVM isolation is off because /dev/kvm is not accessible to your user. Add your user to the kvm group, then sign out and back in. Your vault works the same way as local services.",
+        };
+      }
+    }
+    if (rootfs === undefined || !existsSync(join(rootfs, "index.json"))) {
+      return {
+        mode: "process",
+        reason: "MicroVM isolation is off because this build does not include the microVM image. Your vault and broker run as local services on 127.0.0.1 and work the same way.",
+      };
+    }
+    return { mode: "microvm" };
+  }
+
+  private async startMicrovm(input: { home: string; vaultPort: number; brokerPort: number; mcpCommand: string }): Promise<void> {
+    const rootfs = this.options.microvmRootfs!;
+    const dataRoot = this.options.dataRoot;
+    const microvmHome = join(dataRoot, "microvm");
+    mkdirSync(microvmHome, { recursive: true, mode: 0o700 });
+    writePolicy(join(input.home, "broker"), MICROVM_VAULT_PORT);
+    const sdk = await import("acrylmicrovm");
+    const runtime = new sdk.JsAcrylMicrovm({ homeDir: microvmHome });
+    try {
+      if (await runtime.getInfo(MICROVM_BOX_NAME).catch(() => null)) {
+        await runtime.remove(MICROVM_BOX_NAME, true);
+      }
+    } catch {
+      // stale box state is replaced below
+    }
+    const box = await runtime.create(
+      {
+        rootfsPath: rootfs,
+        cpus: 1,
+        memoryMib: 512,
+        volumes: [{ hostPath: input.home, guestPath: "/data" }],
+        ports: [
+          { hostIp: "127.0.0.1", hostPort: input.vaultPort, guestPort: MICROVM_VAULT_PORT },
+          { hostIp: "127.0.0.1", hostPort: input.brokerPort, guestPort: MICROVM_BROKER_PORT },
+        ],
+        network: { outbound: { mode: "enabled" }, inbound: { mode: "disabled" } },
+        entrypoint: ["/usr/local/bin/node", "/opt/acryl-vault/guest-run.mjs"],
+        env: [
+          { key: "ACRYL_VAULT_HOST_BROKER_URL", value: `http://127.0.0.1:${input.brokerPort}` },
+          { key: "ACRYL_VAULT_MCP_COMMAND", value: input.mcpCommand },
+        ],
+        autoDelete: 0,
+      },
+      MICROVM_BOX_NAME,
+    );
+    const handle: MicrovmHandle = { runtime, box };
+    this.microvm = handle;
+    try {
+      await box.start();
+      this.log(`microvm ${box.id} started on loopback ${String(input.vaultPort)} and ${String(input.brokerPort)}`);
+      await waitFor(() => vaultAlive(input.vaultPort, this.tls.caPem));
+      await waitFor(() => brokerAlive(input.brokerPort));
+    } catch (error) {
+      await this.stopMicrovm();
+      throw error;
+    }
+  }
+
+  private async stopMicrovm(): Promise<void> {
+    const handle = this.microvm;
+    this.microvm = undefined;
+    if (handle === undefined) return;
+    try {
+      await handle.box.stop();
+    } catch {
+      // box may already be stopped
+    }
+    try {
+      await handle.runtime.remove(MICROVM_BOX_NAME, true);
+    } catch {
+      // box may already be removed
+    }
+    try {
+      await handle.runtime.shutdown(3000);
+    } catch {
+      // runtime may already be shutting down
+    }
+  }
+
+  private async startProcesses(input: { cli: string; home: string; vaultDir: string; brokerDir: string; vaultPort: number; brokerPort: number; mcpCommand: string; isolation: IsolationStatus }): Promise<void> {
+    const dataRoot = this.options.dataRoot;
+    const cli = input.cli;
+    const brokerUrl = `http://127.0.0.1:${input.brokerPort}`;
+    const home = input.home;
+    const vaultDir = input.vaultDir;
+    const brokerDir = input.brokerDir;
+    const vaultPort = input.vaultPort;
+    const brokerPort = input.brokerPort;
+    const mcpCommand = input.mcpCommand;
     const nodeEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
 
     const vaultArgs = [
@@ -259,8 +413,8 @@ export class LocalServices {
       "--pairing-token-file",
       pairingTokenFile(dataRoot),
       "--isolation",
-      this.options.isolation.mode,
-      ...(this.options.isolation.reason ? ["--isolation-reason", this.options.isolation.reason] : []),
+      input.isolation.mode,
+      ...(input.isolation.reason ? ["--isolation-reason", input.isolation.reason] : []),
       "--mcp-command",
       mcpCommand,
       "--broker-url",
@@ -313,26 +467,12 @@ export class LocalServices {
     await waitFor(() => vaultAlive(vaultPort, this.tls.caPem));
     startBroker();
     await waitFor(() => brokerAlive(brokerPort));
-
-    mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
-    writeFileSync(
-      connectionFile(dataRoot),
-      `${JSON.stringify({ vaultUrl, brokerUrl, pairingToken: this.token }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-    return {
-      vaultUrl,
-      brokerUrl,
-      pairingToken: this.token,
-      tls: this.tls,
-      isolation: this.options.isolation,
-      connectionFile: connectionFile(dataRoot),
-    };
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
     rmSync(connectionFile(this.options.dataRoot), { force: true });
+    await this.stopMicrovm();
     const children = [this.vault, this.broker].filter((child): child is ChildProcess => child !== undefined);
     for (const child of children) {
       try {
@@ -372,23 +512,13 @@ export class LocalServices {
   }
 }
 
-/** Plain reason per OS while microVM isolation is not the active backend. */
-export function fallbackIsolation(platform: NodeJS.Platform = process.platform, arch: string = process.arch): IsolationStatus {
-  if (platform === "win32") {
-    return {
-      mode: "process",
-      reason:
-        "MicroVM isolation is off on Windows because ACRYL microVMs need Linux KVM or macOS Hypervisor.framework. Your vault works the same way as local services.",
-    };
+function microvmFallbackReason(error: string): string {
+  if (/\/dev\/kvm|kvm/i.test(error)) {
+    return "MicroVM isolation is off because this computer does not allow access to KVM. Add your user to the kvm group, then sign out and back in. Your vault works the same way as local services.";
   }
-  if (platform === "darwin" && arch !== "arm64") {
-    return {
-      mode: "process",
-      reason: "MicroVM isolation is off on Intel Macs because ACRYL microVMs support Apple Silicon only. Your vault works the same way as local services.",
-    };
+  if (/namespace|userns/i.test(error)) {
+    return "MicroVM isolation is off because this computer blocks unprivileged user namespaces, which ACRYL microVMs need. Your vault works the same way as local services.";
   }
-  return {
-    mode: "process",
-    reason: "Vault and broker are running as local services on 127.0.0.1.",
-  };
+  const plain = error.replace(/\s+/g, " ").trim().slice(0, 180);
+  return `MicroVM isolation could not start on this computer (${plain}). Your vault and broker run as local services on 127.0.0.1 instead and still work the same way.`;
 }

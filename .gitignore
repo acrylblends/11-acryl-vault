@@ -6,3 +6,4 @@ package-lock.json
 .env
 .env.*
 plugins/desktop-shell/lib/
+vendor/microvm/

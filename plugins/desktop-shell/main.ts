@@ -13,9 +13,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, Notification, shell, Tray } from "electron";
-import { runMcpServer } from "acrylmicrovmts/mcp";
 
-import { fallbackIsolation, LocalServices, logsDir, readAppConfig, tlsDir, writeAppConfig, type RunningServices } from "./services.ts";
+import { LocalServices, logsDir, readAppConfig, tlsDir, writeAppConfig, type RunningServices } from "./services.ts";
 import { trustLocalCa } from "./local-tls.ts";
 import { createStartupLog, captureConsole } from "./startup.ts";
 import { downloadInstaller, isNewer, latestRelease, startInstall, type ReleaseSource } from "./updater.ts";
@@ -25,24 +24,7 @@ const APP_NAME = "ACRYL Vault";
 const packagedRoot = app.isPackaged ? app.getAppPath() : resolve(import.meta.dirname, "..", "..");
 const appRoot = packagedRoot;
 
-if (process.argv.includes("--mcp")) {
-  void (async () => {
-    let version = "0.1.0";
-    try {
-      version = String((JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8")) as { version?: string }).version ?? version);
-    } catch {
-      // keep fallback version
-    }
-    await runMcpServer({
-      brokerUrl: process.env.ACRYL_BROKER_URL ?? "http://127.0.0.1:14322",
-      token: process.env.ACRYL_AGENT_TOKEN ?? "",
-      version,
-    });
-    process.exit(0);
-  })();
-} else {
-  void main();
-}
+void main();
 
 async function main(): Promise<void> {
   const startup = createStartupLog();
@@ -78,14 +60,14 @@ async function main(): Promise<void> {
   const services = new LocalServices({
     dataRoot,
     mcpCommand: buildMcpCommandTemplate(),
-    isolation: fallbackIsolation(),
+    microvmRootfs: join(appRoot, "vendor", "microvm", "rootfs"),
     log: (line) => startup.line(line),
   });
 
   function buildMcpCommandTemplate(): string {
     const exe = `"${process.execPath.replace(/"/g, '\\"')}"`;
-    const appArg = app.isPackaged ? "" : ` "${appRoot.replace(/"/g, '\\"')}"`;
-    return `${exe}${appArg} --mcp --broker-url {{brokerUrl}} --token {{token}}`;
+    const script = `"${join(appRoot, "mcp.mjs").replace(/"/g, '\\"')}"`;
+    return `${exe} ${script} --broker-url {{brokerUrl}} --token {{token}}`;
   }
 
   const trayIconPath = (): string => {
@@ -263,6 +245,9 @@ async function main(): Promise<void> {
       }),
     );
     const origin = new URL(running!.vaultUrl).origin;
+    const pageUrl = new URL(running!.vaultUrl);
+    pageUrl.searchParams.set("desktopIsolation", running!.isolation.mode);
+    if (running!.isolation.reason) pageUrl.searchParams.set("desktopReason", running!.isolation.reason);
     created.once("ready-to-show", () => {
       if (!process.argv.includes("--hidden")) created.show();
     });
@@ -292,7 +277,7 @@ async function main(): Promise<void> {
         event.preventDefault();
       }
     });
-    void created.loadURL(running!.vaultUrl).catch((error: unknown) => {
+    void created.loadURL(pageUrl.toString()).catch((error: unknown) => {
       console.error(`desktop: the window could not load the vault: ${error instanceof Error ? error.message : String(error)}`);
     });
     return created;
